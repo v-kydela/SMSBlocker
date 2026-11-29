@@ -556,7 +556,6 @@ fun MainNavigation(initialAddress: String? = null, shouldOpenSpam: Boolean = fal
                 if (it.threadId in ids) it.copy(isSpam = true, isArchived = false) else it
             }
             saveThreadsToCache(context, threads)
-            refreshTrigger++
         }
     }
 
@@ -571,7 +570,6 @@ fun MainNavigation(initialAddress: String? = null, shouldOpenSpam: Boolean = fal
                 if (it.threadId in ids) it.copy(isSpam = false) else it
             }
             saveThreadsToCache(context, threads)
-            refreshTrigger++
         }
     }
 
@@ -592,7 +590,6 @@ fun MainNavigation(initialAddress: String? = null, shouldOpenSpam: Boolean = fal
                 if (it.threadId in ids) it.copy(isArchived = true, isSpam = false) else it
             }
             saveThreadsToCache(context, threads)
-            refreshTrigger++
         }
     }
 
@@ -612,7 +609,6 @@ fun MainNavigation(initialAddress: String? = null, shouldOpenSpam: Boolean = fal
                 if (it.threadId in ids) it.copy(isArchived = false) else it
             }
             saveThreadsToCache(context, threads)
-            refreshTrigger++
         }
     }
 
@@ -639,7 +635,6 @@ fun MainNavigation(initialAddress: String? = null, shouldOpenSpam: Boolean = fal
                 if (it.threadId in idsSet) it.copy(read = true) else it
             }
             saveThreadsToCache(context, threads)
-            refreshTrigger++
         }
     }
 
@@ -659,7 +654,6 @@ fun MainNavigation(initialAddress: String? = null, shouldOpenSpam: Boolean = fal
                 if (it.threadId in idsSet) it.copy(read = false) else it
             }
             saveThreadsToCache(context, threads)
-            refreshTrigger++
         }
     }
 
@@ -679,7 +673,6 @@ fun MainNavigation(initialAddress: String? = null, shouldOpenSpam: Boolean = fal
             }
             threads = threads.map { it.copy(read = true) }
             saveThreadsToCache(context, threads)
-            refreshTrigger++
             Toast.makeText(context, "All messages marked as read", Toast.LENGTH_SHORT).show()
         }
     }
@@ -696,10 +689,14 @@ fun MainNavigation(initialAddress: String? = null, shouldOpenSpam: Boolean = fal
         }
     }
 
+    val mainThreads = remember(threads) { threads.filter { !it.isSpam && !it.isArchived } }
+    val spamThreads = remember(threads) { threads.filter { it.isSpam } }
+    val archivedThreads = remember(threads) { threads.filter { it.isArchived && !it.isSpam } }
+
     Box(modifier = Modifier.fillMaxSize()) {
         when (currentScreen) {
             "threads" -> ConversationListScreen(
-                        threads = threads.filter { !it.isSpam && !it.isArchived },
+                        threads = mainThreads,
                         isLoading = isLoading,
                         hasPermissions = hasRequiredPermissions,
                         view = ConversationView.MAIN,
@@ -738,7 +735,7 @@ fun MainNavigation(initialAddress: String? = null, shouldOpenSpam: Boolean = fal
                         onMarkAllAsRead = performMarkAllAsRead
                     )
                     "spam" -> ConversationListScreen(
-                        threads = threads.filter { it.isSpam },
+                        threads = spamThreads,
                         isLoading = isLoading,
                         hasPermissions = hasRequiredPermissions,
                         view = ConversationView.SPAM,
@@ -774,7 +771,7 @@ fun MainNavigation(initialAddress: String? = null, shouldOpenSpam: Boolean = fal
                         onMarkAllAsRead = performMarkAllAsRead
                     )
                     "archived" -> ConversationListScreen(
-                        threads = threads.filter { it.isArchived && !it.isSpam },
+                        threads = archivedThreads,
                         isLoading = isLoading,
                         hasPermissions = hasRequiredPermissions,
                         view = ConversationView.ARCHIVE,
@@ -1371,31 +1368,33 @@ fun ConversationListScreen(
                             containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
                         )
                     ) {
-                        LazyColumn(modifier = Modifier.fillMaxSize()) {
-                            items(filteredThreads, key = { it.threadId }) { thread ->
-                                ThreadItem(
-                                    thread,
-                                    isSelected = selectedThreadIds.contains(thread.threadId),
-                                    onClick = {
-                                        if (selectedThreadIds.isNotEmpty()) {
-                                            val newSelection = if (selectedThreadIds.contains(thread.threadId)) {
-                                                selectedThreadIds - thread.threadId
+                        if (isSearchActive) {
+                            LazyColumn(modifier = Modifier.fillMaxSize()) {
+                                items(filteredThreads, key = { it.threadId }) { thread ->
+                                    ThreadItem(
+                                        thread,
+                                        isSelected = selectedThreadIds.contains(thread.threadId),
+                                        onClick = {
+                                            if (selectedThreadIds.isNotEmpty()) {
+                                                val newSelection = if (selectedThreadIds.contains(thread.threadId)) {
+                                                    selectedThreadIds - thread.threadId
+                                                } else {
+                                                    selectedThreadIds + thread.threadId
+                                                }
+                                                onSelectionChange(newSelection)
                                             } else {
-                                                selectedThreadIds + thread.threadId
+                                                isSearchActive = false
+                                                onThreadClick(thread)
                                             }
-                                            onSelectionChange(newSelection)
-                                        } else {
-                                            isSearchActive = false
-                                            onThreadClick(thread)
-                                        }
-                                    },
-                                    onLongClick = {
-                                        onSelectionChange(selectedThreadIds + thread.threadId)
-                                    },
-                                    actions = actions,
-                                    onAction = handleItemAction
-                                )
-                                HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                                        },
+                                        onLongClick = {
+                                            onSelectionChange(selectedThreadIds + thread.threadId)
+                                        },
+                                        actions = actions,
+                                        onAction = handleItemAction
+                                    )
+                                    HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                                }
                             }
                         }
                     }
@@ -1431,15 +1430,17 @@ fun ConversationListScreen(
                 } else {
                     val listState = rememberLazyListState()
                     val topThreadId = remember(filteredThreads) { filteredThreads.firstOrNull()?.threadId }
+                    var prevTopThreadId by remember { mutableStateOf<String?>(null) }
                     
                     LaunchedEffect(topThreadId) {
-                        // Automatically scroll to top when a new message arrives at the top
-                        // or when the list is updated, provided we're not deep in the list.
-                        // We use a larger threshold (25) to handle bulk updates where many
-                        // items might be inserted at once (e.g. initial load vs cache).
-                        if (listState.firstVisibleItemIndex <= 25) {
-                            listState.animateScrollToItem(0)
+                        if (prevTopThreadId != null && prevTopThreadId != topThreadId) {
+                            if (listState.firstVisibleItemIndex in 1..25) {
+                                listState.animateScrollToItem(0)
+                            } else if (listState.firstVisibleItemIndex > 25) {
+                                listState.scrollToItem(0)
+                            }
                         }
+                        prevTopThreadId = topThreadId
                     }
 
                     LazyColumn(state = listState) {
@@ -1602,12 +1603,14 @@ fun ThreadItem(
                     tint = MaterialTheme.colorScheme.outline
                 )
             }
-            ThreadActionMenu(
-                expanded = showMenu,
-                onDismissRequest = { showMenu = false },
-                actions = itemActions,
-                onAction = { onAction(it, thread) }
-            )
+            if (showMenu) {
+                ThreadActionMenu(
+                    expanded = true,
+                    onDismissRequest = { showMenu = false },
+                    actions = itemActions,
+                    onAction = { onAction(it, thread) }
+                )
+            }
         }
     }
 }
@@ -1955,10 +1958,14 @@ fun ChatScreen(
         }
     }
 
+    var prevMessagesSize by remember { mutableIntStateOf(0) }
     LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) {
-            listState.animateScrollToItem(0)
+        if (prevMessagesSize > 0 && messages.size > prevMessagesSize) {
+            if (listState.firstVisibleItemIndex <= 5) {
+                listState.animateScrollToItem(0)
+            }
         }
+        prevMessagesSize = messages.size
     }
 
     AppScaffold(
@@ -3790,6 +3797,7 @@ private suspend fun markThreadAsRead(context: Context, threadId: String) = withC
 }
 
 private suspend fun markThreadAsUnread(context: Context, threadId: String) = withContext(Dispatchers.IO) {
+    lastSelfWriteTime = System.currentTimeMillis()
     val isDefault = Telephony.Sms.getDefaultSmsPackage(context) == context.packageName
     if (!isDefault) {
         Log.w("SMSBlocker", "Not default SMS app: markThreadAsUnread will likely be ignored by the system.")
@@ -3823,6 +3831,7 @@ private suspend fun markThreadAsUnread(context: Context, threadId: String) = wit
 }
 
 private suspend fun markAllThreadsAsRead(context: Context) = withContext(Dispatchers.IO) {
+    lastSelfWriteTime = System.currentTimeMillis()
     val isDefault = Telephony.Sms.getDefaultSmsPackage(context) == context.packageName
     if (!isDefault) {
         Log.w("SMSBlocker", "Not default SMS app: markAllThreadsAsRead will likely be ignored by the system.")
@@ -3854,6 +3863,7 @@ private suspend fun markAllThreadsAsRead(context: Context) = withContext(Dispatc
 }
 
 private suspend fun deleteThread(context: Context, threadId: String) = withContext(Dispatchers.IO) {
+    lastSelfWriteTime = System.currentTimeMillis()
     val isDefault = Telephony.Sms.getDefaultSmsPackage(context) == context.packageName
     if (!isDefault) {
         withContext(Dispatchers.Main) {
@@ -4032,6 +4042,7 @@ private suspend fun sendMmsMessage(
     imageUri: Uri,
     threadId: String?
 ) = withContext(Dispatchers.IO) {
+    lastSelfWriteTime = System.currentTimeMillis()
     try {
         val contentResolver = context.contentResolver
         val resolvedThreadId = threadId?.takeIf { it != "-1" } 
@@ -4124,6 +4135,7 @@ private fun fetchContactName(contentResolver: ContentResolver, phoneNumber: Stri
 }
 
 private suspend fun blockNumber(context: Context, number: String, reportContent: String? = null) = withContext(Dispatchers.IO) {
+    lastSelfWriteTime = System.currentTimeMillis()
     val isDefault = Telephony.Sms.getDefaultSmsPackage(context) == context.packageName
     
     // Always track in local manual list
@@ -4154,6 +4166,7 @@ private suspend fun blockNumber(context: Context, number: String, reportContent:
 }
 
 private suspend fun unblockNumber(context: Context, number: String) = withContext(Dispatchers.IO) {
+    lastSelfWriteTime = System.currentTimeMillis()
     // Remove from local manual list
     val current = getManualSpam(context)
     saveManualSpam(context, current - number)
@@ -4175,6 +4188,7 @@ private suspend fun unblockNumber(context: Context, number: String) = withContex
 }
 
 private suspend fun markThreadArchived(context: Context, threadId: String, archived: Boolean) = withContext(Dispatchers.IO) {
+    lastSelfWriteTime = System.currentTimeMillis()
     val isDefault = Telephony.Sms.getDefaultSmsPackage(context) == context.packageName
     if (!isDefault) {
         withContext(Dispatchers.Main) {
@@ -4359,6 +4373,7 @@ private suspend fun scanAndApplyBlockingRules(context: Context): ScanReportResul
 }
 
 private suspend fun markThreadAsSpam(context: Context, threadId: String, isSpam: Boolean, showToast: Boolean = true) = withContext(Dispatchers.IO) {
+    lastSelfWriteTime = System.currentTimeMillis()
     val prefs = context.getSharedPreferences("spam_timestamps", Context.MODE_PRIVATE)
     prefs.edit {
         if (isSpam) {
