@@ -508,10 +508,22 @@ fun MainNavigation(initialAddress: String? = null, shouldOpenSpam: Boolean = fal
                 }
                 
                 val timestamps = spamTimestampPrefs.all
-                syncedThreads.filter { it.isSpam }.forEach { thread ->
-                    val addedAt = timestamps[thread.threadId] as? Long ?: 0L
-                    if (addedAt in 1..<sevenDaysAgo) {
-                        deleteThread(context, thread.threadId)
+                val toAutoDelete = syncedThreads.filter { thread ->
+                    if (!thread.isSpam) return@filter false
+                    val addedAt = (timestamps[thread.threadId] as? Long)
+                        ?: (timestamps[thread.threadId] as? String)?.toLongOrNull()
+                        ?: 0L
+                    (addedAt in 1..<sevenDaysAgo) || (thread.date in 1..<sevenDaysAgo)
+                }
+
+                if (toAutoDelete.isNotEmpty()) {
+                    val deletedIds = toAutoDelete.map { it.threadId }.toSet()
+                    toAutoDelete.forEach { thread ->
+                        deleteThread(context, thread.threadId, address = thread.address, isAutoDelete = true)
+                    }
+                    withContext(Dispatchers.Main) {
+                        threads = threads.filter { it.threadId !in deletedIds }
+                        saveThreadsToCache(context, threads)
                     }
                 }
                 
@@ -536,9 +548,10 @@ fun MainNavigation(initialAddress: String? = null, shouldOpenSpam: Boolean = fal
         pendingDeletions = updatedDeletions
         deletionPrefs.edit { putStringSet("ids", updatedDeletions) }
         scope.launch {
-            threadIds.forEach {
-                messageCache.remove(it)
-                deleteThread(context, it)
+            threadIds.forEach { tid ->
+                messageCache.remove(tid)
+                val targetThread = threads.find { it.threadId == tid }
+                deleteThread(context, tid, address = targetThread?.address, isAutoDelete = false)
             }
             threads = threads.filter { it.threadId !in threadIds }
             saveThreadsToCache(context, threads)
@@ -3862,12 +3875,19 @@ private suspend fun markAllThreadsAsRead(context: Context) = withContext(Dispatc
     }
 }
 
-private suspend fun deleteThread(context: Context, threadId: String) = withContext(Dispatchers.IO) {
+private suspend fun deleteThread(
+    context: Context, 
+    threadId: String, 
+    address: String? = null, 
+    isAutoDelete: Boolean = false
+) = withContext(Dispatchers.IO) {
     lastSelfWriteTime = System.currentTimeMillis()
     val isDefault = Telephony.Sms.getDefaultSmsPackage(context) == context.packageName
     if (!isDefault) {
-        withContext(Dispatchers.Main) {
-            Toast.makeText(context, "Please set SMS Blocker as default to delete messages", Toast.LENGTH_LONG).show()
+        if (!isAutoDelete) {
+            withContext(Dispatchers.Main) {
+                Toast.makeText(context, "Please set SMS Blocker as default to delete messages", Toast.LENGTH_LONG).show()
+            }
         }
         Log.w("SMSBlocker", "Not default SMS app: deleteThread will likely fail.")
         return@withContext
@@ -3875,50 +3895,107 @@ private suspend fun deleteThread(context: Context, threadId: String) = withConte
 
     try {
         val contentResolver = context.contentResolver
-        context.getSharedPreferences("spam_timestamps", Context.MODE_PRIVATE).edit { remove(threadId) }
+        val spamTimestampPrefs = context.getSharedPreferences("spam_timestamps", Context.MODE_PRIVATE)
+        spamTimestampPrefs.edit { remove(threadId) }
         clearLocalReactions(context, threadId)
         
-        // 1. Delete the conversation entry itself - this usually deletes associated messages too
-        // Try multiple URIs to ensure compatibility
-        val threadUris = listOf(
-            "content://mms-sms/conversations/$threadId".toUri(),
-            "content://sms/conversations/$threadId".toUri()
-        )
-        
-        var totalDeleted = 0
-        for (uri in threadUris) {
-            try {
-                val count = contentResolver.delete(uri, null, null)
-                totalDeleted += count
-                Log.d("SMSBlocker", "Deleted from $uri: $count")
-            } catch (e: Exception) {
-                Log.w("SMSBlocker", "Failed to delete from $uri: ${e.message}")
+        var effectiveThreadId = threadId
+        if ((effectiveThreadId == "-1" || effectiveThreadId.isBlank()) && !address.isNullOrBlank()) {
+            val resolvedId = fetchThreadIdByAddress(context, address)
+            if (resolvedId != null) {
+                effectiveThreadId = resolvedId
+                spamTimestampPrefs.edit { remove(effectiveThreadId) }
+                clearLocalReactions(context, effectiveThreadId)
             }
         }
 
-        // 2. Explicitly delete messages if thread deletion didn't clear them
-        val smsDeleted = contentResolver.delete(
-            Telephony.Sms.CONTENT_URI,
-            "${Telephony.Sms.THREAD_ID} = ?",
-            arrayOf(threadId)
-        )
-        val mmsDeleted = contentResolver.delete(
-            Telephony.Mms.CONTENT_URI,
-            "thread_id = ?",
-            arrayOf(threadId)
-        )
-        
-        Log.d("SMSBlocker", "Explicit message delete: SMS=$smsDeleted, MMS=$mmsDeleted")
-        
-        if (totalDeleted == 0 && smsDeleted == 0 && mmsDeleted == 0) {
-            withContext(Dispatchers.Main) {
-                Toast.makeText(context, "System refused to delete this thread", Toast.LENGTH_SHORT).show()
+        var totalDeleted = 0
+
+        // 1. Delete conversation entry via MmsSmsProvider
+        if (effectiveThreadId != "-1" && effectiveThreadId.isNotBlank()) {
+            val urisToTry = listOf(
+                "content://mms-sms/conversations/$effectiveThreadId".toUri(),
+                Uri.withAppendedPath(Telephony.Threads.CONTENT_URI, effectiveThreadId)
+            ).distinct()
+
+            for (uri in urisToTry) {
+                try {
+                    val count = contentResolver.delete(uri, null, null)
+                    if (count > 0) {
+                        totalDeleted += count
+                        Log.d("SMSBlocker", "Deleted conversation from $uri: $count")
+                    }
+                } catch (e: Exception) {
+                    Log.w("SMSBlocker", "Failed deleting from $uri: ${e.message}")
+                }
+            }
+
+            // 2. Explicitly delete messages by thread_id from SMS & MMS tables
+            try {
+                val smsCount = contentResolver.delete(
+                    Telephony.Sms.CONTENT_URI,
+                    "${Telephony.Sms.THREAD_ID} = ?",
+                    arrayOf(effectiveThreadId)
+                )
+                totalDeleted += smsCount
+                Log.d("SMSBlocker", "Deleted SMS by thread_id: $smsCount")
+            } catch (e: Exception) {
+                Log.w("SMSBlocker", "Failed deleting SMS by thread_id: ${e.message}")
+            }
+
+            try {
+                val mmsCount = contentResolver.delete(
+                    Telephony.Mms.CONTENT_URI,
+                    "thread_id = ?",
+                    arrayOf(effectiveThreadId)
+                )
+                totalDeleted += mmsCount
+                Log.d("SMSBlocker", "Deleted MMS by thread_id: $mmsCount")
+            } catch (e: Exception) {
+                Log.w("SMSBlocker", "Failed deleting MMS by thread_id: ${e.message}")
             }
         }
+
+        // 3. Fallback: Delete messages by address if provided
+        if (!address.isNullOrBlank() && address != "Unknown") {
+            val rawAddress = address.trim()
+            val normalizedAddress = rawAddress.replace(Regex("[^0-9+]"), "")
+
+            val addressesToTarget = mutableSetOf(rawAddress)
+            if (normalizedAddress.isNotBlank()) {
+                addressesToTarget.add(normalizedAddress)
+            }
+
+            for (addr in addressesToTarget) {
+                try {
+                    val smsCount = contentResolver.delete(
+                        Telephony.Sms.CONTENT_URI,
+                        "${Telephony.Sms.ADDRESS} = ?",
+                        arrayOf(addr)
+                    )
+                    totalDeleted += smsCount
+                    if (smsCount > 0) {
+                        Log.d("SMSBlocker", "Deleted SMS by address ($addr): $smsCount")
+                    }
+                } catch (e: Exception) {
+                    Log.w("SMSBlocker", "Failed deleting SMS by address ($addr): ${e.message}")
+                }
+            }
+        }
+
+        try {
+            contentResolver.notifyChange(Telephony.Sms.CONTENT_URI, null)
+            contentResolver.notifyChange("content://mms-sms/conversations/".toUri(), null)
+        } catch (_: Exception) {}
+
+        Log.d("SMSBlocker", "deleteThread total rows deleted for threadId=$threadId address=$address: $totalDeleted")
+        
     } catch (e: Exception) {
         Log.e("SMSBlocker", "Failed to delete thread", e)
-        withContext(Dispatchers.Main) {
-            Toast.makeText(context, "Error deleting: ${e.message}", Toast.LENGTH_SHORT).show()
+        if (!isAutoDelete) {
+            withContext(Dispatchers.Main) {
+                Toast.makeText(context, "Error deleting: ${e.message}", Toast.LENGTH_SHORT).show()
+            }
         }
     }
 }
