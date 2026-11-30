@@ -11,6 +11,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
@@ -2438,14 +2439,18 @@ fun MessageBubble(
                 SelectionContainer {
                     Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
                         if (message.imageUri != null) {
-                            val videoThumbnail = if (message.isVideo) rememberVideoThumbnail(message.imageUri) else null
-                            val imageModel: Any = if (message.isVideo) (videoThumbnail ?: message.imageUri) else message.imageUri
+                            val imageModel = if (message.isVideo) {
+                                rememberVideoThumbnail(message.imageUri)
+                            } else {
+                                rememberMmsImage(message.imageUri)
+                            }
 
                             Box(
                                 modifier = Modifier
                                     .padding(bottom = 4.dp)
                                     .sizeIn(maxWidth = 240.dp, maxHeight = 320.dp)
                                     .clip(RoundedCornerShape(8.dp))
+                                    .background(MaterialTheme.colorScheme.surfaceVariant)
                                     .clickable {
                                         if (message.isVideo) {
                                             openVideo(context, message.imageUri)
@@ -2455,12 +2460,21 @@ fun MessageBubble(
                                     },
                                 contentAlignment = Alignment.Center
                             ) {
-                                AsyncImage(
-                                    model = imageModel,
-                                    contentDescription = if (message.isVideo) "Video attachment" else "Image attachment",
-                                    modifier = Modifier.fillMaxWidth(),
-                                    contentScale = ContentScale.Fit
-                                )
+                                if (imageModel != null) {
+                                    AsyncImage(
+                                        model = imageModel,
+                                        contentDescription = if (message.isVideo) "Video attachment" else "Image attachment",
+                                        modifier = Modifier.fillMaxWidth(),
+                                        contentScale = ContentScale.Fit
+                                    )
+                                } else {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier
+                                            .size(24.dp)
+                                            .padding(4.dp),
+                                        strokeWidth = 2.dp
+                                    )
+                                }
                                 if (message.isVideo) {
                                     Surface(
                                         shape = RoundedCornerShape(24.dp),
@@ -3308,10 +3322,43 @@ private suspend fun resolveThreadDetails(context: Context, threads: List<Message
     }
 }
 
+private fun isImagePart(ct: String?, cl: String?, name: String?, fn: String?): Boolean {
+    if (ct != null) {
+        val lowerCt = ct.lowercase()
+        if (lowerCt.startsWith("image/") || lowerCt.contains("image/")) return true
+    }
+    val names = listOfNotNull(cl, name, fn)
+    return names.any { n ->
+        val lower = n.lowercase()
+        lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") ||
+        lower.endsWith(".gif") || lower.endsWith(".webp") || lower.endsWith(".heic") ||
+        lower.endsWith(".heif") || lower.endsWith(".bmp")
+    }
+}
+
+private fun isVideoPart(ct: String?, cl: String?, name: String?, fn: String?): Boolean {
+    if (ct != null) {
+        val lowerCt = ct.lowercase()
+        if (lowerCt.startsWith("video/") || lowerCt.contains("video/")) return true
+    }
+    val names = listOfNotNull(cl, name, fn)
+    return names.any { n ->
+        val lower = n.lowercase()
+        lower.endsWith(".mp4") || lower.endsWith(".3gp") || lower.endsWith(".mkv") ||
+        lower.endsWith(".webm") || lower.endsWith(".avi") || lower.endsWith(".mov")
+    }
+}
+
+private fun isTextPart(ct: String?): Boolean {
+    if (ct == null) return false
+    val lowerCt = ct.lowercase()
+    return lowerCt == "text/plain" || lowerCt.startsWith("text/") || lowerCt.contains("text/plain")
+}
+
 private fun fetchMmsDataBulk(contentResolver: ContentResolver, mmsIds: List<String>): Map<String, MmsData> {
     if (mmsIds.isEmpty()) return emptyMap()
     val resultMap = mutableMapOf<String, MmsData>()
-    val projection = arrayOf("mid", "ct", "text", "_id")
+    val projection = arrayOf("mid", "ct", "text", "_id", "cl", "name", "fn")
     val uri = "content://mms/part".toUri()
 
     mmsIds.chunked(100).forEach { chunk ->
@@ -3324,24 +3371,33 @@ private fun fetchMmsDataBulk(contentResolver: ContentResolver, mmsIds: List<Stri
                 val ctIdx = cursor.getColumnIndex("ct")
                 val textIdx = cursor.getColumnIndex("text")
                 val idIdx = cursor.getColumnIndex("_id")
+                val clIdx = cursor.getColumnIndex("cl")
+                val nameIdx = cursor.getColumnIndex("name")
+                val fnIdx = cursor.getColumnIndex("fn")
                 if (midIdx == -1) return@use
 
                 while (cursor.moveToNext()) {
                     val mid = cursor.getString(midIdx) ?: continue
                     val ct = if (ctIdx != -1) cursor.getString(ctIdx) else null
+                    val cl = if (clIdx != -1) cursor.getString(clIdx) else null
+                    val name = if (nameIdx != -1) cursor.getString(nameIdx) else null
+                    val fn = if (fnIdx != -1) cursor.getString(fnIdx) else null
+
                     val existing = resultMap[mid] ?: MmsData("", null, false)
 
                     var text = existing.text
                     var imageUri = existing.imageUri
                     var isVideo = existing.isVideo
 
-                    if (ct == "text/plain") {
+                    if (isTextPart(ct)) {
                         if (textIdx != -1) text += (cursor.getString(textIdx) ?: "")
-                    } else if (ct != null && (ct.startsWith("image/") || ct.startsWith("video/"))) {
+                    } else if (isImagePart(ct, cl, name, fn) || isVideoPart(ct, cl, name, fn)) {
                         if (idIdx != -1) {
                             val partId = cursor.getString(idIdx)
-                            imageUri = "content://mms/part/$partId".toUri()
-                            isVideo = ct.startsWith("video/")
+                            if (!partId.isNullOrBlank()) {
+                                imageUri = "content://mms/part/$partId".toUri()
+                                isVideo = isVideoPart(ct, cl, name, fn)
+                            }
                         }
                     }
                     resultMap[mid] = MmsData(text, imageUri, isVideo)
@@ -3745,7 +3801,7 @@ private fun fetchMmsData(contentResolver: ContentResolver, mmsId: String): MmsDa
     val selection = "mid = ?"
     val selectionArgs = arrayOf(mmsId)
     val uri = "content://mms/part".toUri()
-    val projection = arrayOf("ct", "text", "_id")
+    val projection = arrayOf("ct", "text", "_id", "cl", "name", "fn")
     var text = ""
     var imageUri: Uri? = null
     var isVideo = false
@@ -3755,16 +3811,25 @@ private fun fetchMmsData(contentResolver: ContentResolver, mmsId: String): MmsDa
             val ctIdx = cursor.getColumnIndex("ct")
             val textIdx = cursor.getColumnIndex("text")
             val idIdx = cursor.getColumnIndex("_id")
+            val clIdx = cursor.getColumnIndex("cl")
+            val nameIdx = cursor.getColumnIndex("name")
+            val fnIdx = cursor.getColumnIndex("fn")
             
             while (cursor.moveToNext()) {
                 val ct = if (ctIdx != -1) cursor.getString(ctIdx) else null
-                if (ct == "text/plain") {
+                val cl = if (clIdx != -1) cursor.getString(clIdx) else null
+                val name = if (nameIdx != -1) cursor.getString(nameIdx) else null
+                val fn = if (fnIdx != -1) cursor.getString(fnIdx) else null
+
+                if (isTextPart(ct)) {
                     if (textIdx != -1) text += (cursor.getString(textIdx) ?: "")
-                } else if (ct != null && (ct.startsWith("image/") || ct.startsWith("video/"))) {
+                } else if (isImagePart(ct, cl, name, fn) || isVideoPart(ct, cl, name, fn)) {
                     if (idIdx != -1) {
                         val partId = cursor.getString(idIdx)
-                        imageUri = "content://mms/part/$partId".toUri()
-                        isVideo = ct.startsWith("video/")
+                        if (!partId.isNullOrBlank()) {
+                            imageUri = "content://mms/part/$partId".toUri()
+                            isVideo = isVideoPart(ct, cl, name, fn)
+                        }
                     }
                 }
             }
@@ -4059,6 +4124,54 @@ private suspend fun sendMessage(context: Context, address: String, body: String,
         context.contentResolver.insert(Telephony.Sms.Sent.CONTENT_URI, values)
     } catch (e: Exception) {
         e.printStackTrace()
+    }
+}
+
+@Composable
+fun rememberMmsImage(uri: Uri?, maxDimension: Int = 2048): Any? {
+    val context = LocalContext.current
+    var imageModel by remember(uri) { mutableStateOf<Any?>(uri) }
+
+    LaunchedEffect(uri) {
+        if (uri != null) {
+            withContext(Dispatchers.IO) {
+                val decoded = decodeBitmapFromUri(context, uri, maxDimension)
+                if (decoded != null) {
+                    imageModel = decoded
+                }
+            }
+        } else {
+            imageModel = null
+        }
+    }
+    return imageModel
+}
+
+private fun decodeBitmapFromUri(context: Context, uri: Uri, maxDimension: Int): Bitmap? {
+    return try {
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+            val options = BitmapFactory.Options().apply {
+                inJustDecodeBounds = true
+            }
+            BitmapFactory.decodeStream(stream, null, options)
+            var sampleSize = 1
+            if (options.outWidth > maxDimension || options.outHeight > maxDimension) {
+                val halfWidth = options.outWidth / 2
+                val halfHeight = options.outHeight / 2
+                while (halfWidth / sampleSize >= maxDimension && halfHeight / sampleSize >= maxDimension) {
+                    sampleSize *= 2
+                }
+            }
+            val decodeOptions = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+            }
+            context.contentResolver.openInputStream(uri)?.use { secondaryStream ->
+                BitmapFactory.decodeStream(secondaryStream, null, decodeOptions)
+            }
+        }
+    } catch (e: Exception) {
+        Log.e("SMSBlocker", "Error decoding bitmap from Uri: $uri", e)
+        null
     }
 }
 
@@ -4524,19 +4637,24 @@ fun FullScreenImage(uri: Uri, onDismiss: () -> Unit) {
                 ),
             contentAlignment = Alignment.Center
         ) {
-            AsyncImage(
-                model = uri,
-                contentDescription = "Full Screen Image",
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer(
-                        scaleX = scale,
-                        scaleY = scale,
-                        translationX = offset.x,
-                        translationY = offset.y
-                    ),
-                contentScale = ContentScale.Fit
-            )
+            val imageModel = rememberMmsImage(uri, maxDimension = 4096)
+            if (imageModel != null) {
+                AsyncImage(
+                    model = imageModel,
+                    contentDescription = "Full Screen Image",
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer(
+                            scaleX = scale,
+                            scaleY = scale,
+                            translationX = offset.x,
+                            translationY = offset.y
+                        ),
+                    contentScale = ContentScale.Fit
+                )
+            } else {
+                CircularProgressIndicator(color = Color.White)
+            }
             IconButton(
                 onClick = onDismiss,
                 modifier = Modifier

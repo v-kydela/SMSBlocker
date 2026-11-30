@@ -456,14 +456,16 @@ fun extractMimeTypeFromPartHeader(headerBytes: ByteArray): String? {
     }
     val str = String(headerBytes, Charsets.ISO_8859_1)
     return when {
-        str.contains("image/jpeg", ignoreCase = true) -> "image/jpeg"
+        str.contains("image/jpeg", ignoreCase = true) || str.contains("image/jpg", ignoreCase = true) || str.contains("image/pjpeg", ignoreCase = true) -> "image/jpeg"
         str.contains("image/png", ignoreCase = true) -> "image/png"
         str.contains("image/gif", ignoreCase = true) -> "image/gif"
         str.contains("image/webp", ignoreCase = true) -> "image/webp"
-        str.contains("image/heic", ignoreCase = true) -> "image/heic"
+        str.contains("image/heic", ignoreCase = true) || str.contains("image/heif", ignoreCase = true) -> "image/heic"
         str.contains("video/mp4", ignoreCase = true) -> "video/mp4"
         str.contains("video/3gpp", ignoreCase = true) || str.contains("video/3gp", ignoreCase = true) -> "video/3gpp"
         str.contains("text/plain", ignoreCase = true) -> "text/plain"
+        str.contains("image/", ignoreCase = true) -> "image/jpeg"
+        str.contains("video/", ignoreCase = true) -> "video/mp4"
         else -> null
     }
 }
