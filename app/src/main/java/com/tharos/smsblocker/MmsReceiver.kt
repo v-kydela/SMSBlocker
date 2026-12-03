@@ -215,6 +215,7 @@ class MmsReceiver : BroadcastReceiver() {
         }
 
         // Notify UI of update
+        context.contentResolver.notifyChange(Telephony.Sms.CONTENT_URI, null)
         context.contentResolver.notifyChange(Telephony.Mms.CONTENT_URI, null)
         context.contentResolver.notifyChange("content://mms-sms/conversations/".toUri(), null)
 

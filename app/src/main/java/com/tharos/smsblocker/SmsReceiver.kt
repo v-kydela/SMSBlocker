@@ -62,6 +62,16 @@ class SmsReceiver : BroadcastReceiver() {
                     showNotification(context, sender, body, timestamp)
                 }
             }
+            notifyDatabaseChange(context)
+        }
+    }
+
+    private fun notifyDatabaseChange(context: Context) {
+        try {
+            context.contentResolver.notifyChange(Telephony.Sms.CONTENT_URI, null)
+            context.contentResolver.notifyChange("content://mms-sms/conversations/".toUri(), null)
+        } catch (e: Exception) {
+            Log.e("SmsReceiver", "Error notifying database change", e)
         }
     }
 

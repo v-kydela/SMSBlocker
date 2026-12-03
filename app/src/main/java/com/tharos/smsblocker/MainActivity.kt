@@ -331,28 +331,23 @@ fun MainNavigation(initialAddress: String? = null, shouldOpenSpam: Boolean = fal
         mutableStateOf(contactPrefs.all.mapValues { it.value.toString() }) 
     }
 
-    // Register a ContentObserver to listen for SMS database changes
+    // Register a ContentObserver to listen for SMS and MMS database changes
     val observer = remember {
-        object : android.database.ContentObserver(null) {
+        object : android.database.ContentObserver(android.os.Handler(android.os.Looper.getMainLooper())) {
             override fun onChange(selfChange: Boolean) {
-                if (System.currentTimeMillis() - lastSelfWriteTime < 2000) {
-                    Log.d("SMSBlocker", "Ignoring self-triggered SMS DB change notification")
-                    return
-                }
-                Log.d("SMSBlocker", "External SMS Database changed, triggering refresh")
+                Log.d("SMSBlocker", "SMS/MMS Database changed, triggering refresh")
                 refreshTrigger++
             }
         }
     }
 
     DisposableEffect(Unit) {
-        context.contentResolver.registerContentObserver(
-            Telephony.Sms.CONTENT_URI,
-            true,
-            observer
-        )
+        val cr = context.contentResolver
+        cr.registerContentObserver(Telephony.Sms.CONTENT_URI, true, observer)
+        cr.registerContentObserver(Telephony.Mms.CONTENT_URI, true, observer)
+        cr.registerContentObserver("content://mms-sms/".toUri(), true, observer)
         onDispose {
-            context.contentResolver.unregisterContentObserver(observer)
+            cr.unregisterContentObserver(observer)
         }
     }
 
@@ -1959,10 +1954,21 @@ fun ChatScreen(
     }
 
     LaunchedEffect(refreshTrigger) {
-        if (refreshTrigger > 0 && currentThreadId != "-1" && !isLoading) {
-            val fullList = fetchMessagesForThread(context, currentThreadId, limit = null)
-            messages = fullList
-            messageCache[currentThreadId] = fullList
+        if (refreshTrigger > 0) {
+            var targetId = currentThreadId
+            if (targetId == "-1" && address.isNotBlank()) {
+                val resolvedId = fetchThreadIdByAddress(context, address)
+                if (resolvedId != null) {
+                    targetId = resolvedId
+                    currentThreadId = resolvedId
+                }
+            }
+            if (targetId != "-1") {
+                val fullList = fetchMessagesForThread(context, targetId, limit = null)
+                messages = fullList
+                messageCache[targetId] = fullList
+                markThreadAsRead(context, targetId)
+            }
         }
     }
 
