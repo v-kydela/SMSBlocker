@@ -3363,7 +3363,7 @@ private fun isImagePart(ct: String?, cl: String?, name: String?, fn: String?): B
         val lower = n.lowercase()
         lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") ||
         lower.endsWith(".gif") || lower.endsWith(".webp") || lower.endsWith(".heic") ||
-        lower.endsWith(".heif") || lower.endsWith(".bmp")
+        lower.endsWith(".heif") || lower.endsWith(".bmp") || lower.contains("image") || lower.startsWith("img_")
     }
 }
 
@@ -3376,7 +3376,7 @@ private fun isVideoPart(ct: String?, cl: String?, name: String?, fn: String?): B
     return names.any { n ->
         val lower = n.lowercase()
         lower.endsWith(".mp4") || lower.endsWith(".3gp") || lower.endsWith(".mkv") ||
-        lower.endsWith(".webm") || lower.endsWith(".avi") || lower.endsWith(".mov")
+        lower.endsWith(".webm") || lower.endsWith(".avi") || lower.endsWith(".mov") || lower.contains("video")
     }
 }
 
@@ -4158,48 +4158,72 @@ private suspend fun sendMessage(context: Context, address: String, body: String,
     }
 }
 
-@Composable
-fun rememberMmsImage(uri: Uri?, maxDimension: Int = 2048): Any? {
-    val context = LocalContext.current
-    var imageModel by remember(uri) { mutableStateOf<Any?>(uri) }
+private val bitmapCache = object : android.util.LruCache<String, Bitmap>(
+    (Runtime.getRuntime().maxMemory() / 1024 / 8).toInt().coerceAtLeast(1024 * 16)
+) {
+    override fun sizeOf(key: String, value: Bitmap): Int {
+        return value.byteCount / 1024
+    }
+}
 
-    LaunchedEffect(uri) {
-        if (uri != null) {
+@Composable
+fun rememberMmsImage(uri: Uri?, maxDimension: Int = 1024): Any? {
+    val context = LocalContext.current
+    if (uri == null) return null
+
+    val cacheKey = "${uri}_$maxDimension"
+    val cached = remember(cacheKey) { bitmapCache.get(cacheKey) }
+    var imageModel by remember(cacheKey) { mutableStateOf<Any?>(cached) }
+
+    LaunchedEffect(cacheKey) {
+        if (cached == null) {
             withContext(Dispatchers.IO) {
                 val decoded = decodeBitmapFromUri(context, uri, maxDimension)
                 if (decoded != null) {
                     imageModel = decoded
                 }
             }
-        } else {
-            imageModel = null
         }
     }
     return imageModel
 }
 
 private fun decodeBitmapFromUri(context: Context, uri: Uri, maxDimension: Int): Bitmap? {
+    val cacheKey = "${uri}_$maxDimension"
+    bitmapCache.get(cacheKey)?.let { return it }
+
     return try {
-        context.contentResolver.openInputStream(uri)?.use { stream ->
-            val options = BitmapFactory.Options().apply {
-                inJustDecodeBounds = true
-            }
-            BitmapFactory.decodeStream(stream, null, options)
-            var sampleSize = 1
-            if (options.outWidth > maxDimension || options.outHeight > maxDimension) {
-                val halfWidth = options.outWidth / 2
-                val halfHeight = options.outHeight / 2
-                while (halfWidth / sampleSize >= maxDimension && halfHeight / sampleSize >= maxDimension) {
-                    sampleSize *= 2
-                }
-            }
-            val decodeOptions = BitmapFactory.Options().apply {
-                inSampleSize = sampleSize
-            }
-            context.contentResolver.openInputStream(uri)?.use { secondaryStream ->
-                BitmapFactory.decodeStream(secondaryStream, null, decodeOptions)
-            }
+        val options = BitmapFactory.Options().apply {
+            inJustDecodeBounds = true
         }
+
+        // Pass 1: Decode bounds only and close input stream
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, options)
+        }
+
+        if (options.outWidth <= 0 || options.outHeight <= 0) {
+            return null
+        }
+
+        var sampleSize = 1
+        while (options.outWidth / sampleSize > maxDimension || options.outHeight / sampleSize > maxDimension) {
+            sampleSize *= 2
+        }
+
+        val decodeOptions = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize
+        }
+
+        // Pass 2: Decode scaled bitmap after first stream has closed
+        val bitmap = context.contentResolver.openInputStream(uri)?.use { secondaryStream ->
+            BitmapFactory.decodeStream(secondaryStream, null, decodeOptions)
+        }
+
+        if (bitmap != null) {
+            bitmapCache.put(cacheKey, bitmap)
+        }
+        bitmap
     } catch (e: Exception) {
         Log.e("SMSBlocker", "Error decoding bitmap from Uri: $uri", e)
         null
@@ -4209,9 +4233,14 @@ private fun decodeBitmapFromUri(context: Context, uri: Uri, maxDimension: Int): 
 @Composable
 fun rememberVideoThumbnail(uri: Uri?): Bitmap? {
     val context = LocalContext.current
-    var bitmap by remember(uri) { mutableStateOf<Bitmap?>(null) }
-    LaunchedEffect(uri) {
-        if (uri != null) {
+    if (uri == null) return null
+
+    val cacheKey = "video_$uri"
+    val cached = remember(cacheKey) { bitmapCache.get(cacheKey) }
+    var bitmap by remember(cacheKey) { mutableStateOf<Bitmap?>(cached) }
+
+    LaunchedEffect(cacheKey) {
+        if (cached == null) {
             withContext(Dispatchers.IO) {
                 var retriever: MediaMetadataRetriever? = null
                 try {
@@ -4219,15 +4248,16 @@ fun rememberVideoThumbnail(uri: Uri?): Bitmap? {
                     retriever.setDataSource(context, uri)
                     val frame = retriever.getFrameAtTime(1000000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                         ?: retriever.frameAtTime
-                    bitmap = frame
+                    if (frame != null) {
+                        bitmapCache.put(cacheKey, frame)
+                        bitmap = frame
+                    }
                 } catch (e: Exception) {
                     Log.e("SMSBlocker", "Failed to extract video thumbnail", e)
                 } finally {
                     try { retriever?.release() } catch (_: Exception) {}
                 }
             }
-        } else {
-            bitmap = null
         }
     }
     return bitmap
