@@ -30,6 +30,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -131,6 +132,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
@@ -2184,12 +2186,21 @@ fun ChatScreen(
                                     .clip(RoundedCornerShape(8.dp)),
                                 contentAlignment = Alignment.Center
                             ) {
-                                AsyncImage(
-                                    model = previewModel,
-                                    contentDescription = "Attachment preview",
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentScale = ContentScale.Crop
-                                )
+                                if (previewModel is Bitmap) {
+                                    Image(
+                                        bitmap = previewModel.asImageBitmap(),
+                                        contentDescription = "Attachment preview",
+                                        modifier = Modifier.fillMaxSize(),
+                                        contentScale = ContentScale.Crop
+                                    )
+                                } else {
+                                    AsyncImage(
+                                        model = previewModel,
+                                        contentDescription = "Attachment preview",
+                                        modifier = Modifier.fillMaxSize(),
+                                        contentScale = ContentScale.Crop
+                                    )
+                                }
                                 if (isVideo) {
                                     Surface(
                                         shape = RoundedCornerShape(12.dp),
@@ -2491,9 +2502,9 @@ fun MessageBubble(
                                     },
                                 contentAlignment = Alignment.Center
                             ) {
-                                if (imageModel != null) {
-                                    AsyncImage(
-                                        model = imageModel,
+                                if (imageModel is Bitmap) {
+                                    Image(
+                                        bitmap = imageModel.asImageBitmap(),
                                         contentDescription = if (message.isVideo) "Video attachment" else "Image attachment",
                                         modifier = Modifier.fillMaxWidth(),
                                         contentScale = ContentScale.Fit
@@ -4159,7 +4170,7 @@ private suspend fun sendMessage(context: Context, address: String, body: String,
 }
 
 private val bitmapCache = object : android.util.LruCache<String, Bitmap>(
-    (Runtime.getRuntime().maxMemory() / 1024 / 8).toInt().coerceAtLeast(1024 * 16)
+    (Runtime.getRuntime().maxMemory() / 1024 / 4).toInt().coerceAtLeast(1024 * 32)
 ) {
     override fun sizeOf(key: String, value: Bitmap): Int {
         return value.byteCount / 1024
@@ -4167,7 +4178,7 @@ private val bitmapCache = object : android.util.LruCache<String, Bitmap>(
 }
 
 @Composable
-fun rememberMmsImage(uri: Uri?, maxDimension: Int = 1024): Any? {
+fun rememberMmsImage(uri: Uri?, maxDimension: Int = 640): Any? {
     val context = LocalContext.current
     if (uri == null) return null
 
@@ -4698,10 +4709,10 @@ fun FullScreenImage(uri: Uri, onDismiss: () -> Unit) {
                 ),
             contentAlignment = Alignment.Center
         ) {
-            val imageModel = rememberMmsImage(uri, maxDimension = 4096)
-            if (imageModel != null) {
-                AsyncImage(
-                    model = imageModel,
+            val imageModel = rememberMmsImage(uri, maxDimension = 3072)
+            if (imageModel is Bitmap) {
+                Image(
+                    bitmap = imageModel.asImageBitmap(),
                     contentDescription = "Full Screen Image",
                     modifier = Modifier
                         .fillMaxSize()
